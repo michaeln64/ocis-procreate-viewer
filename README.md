@@ -18,7 +18,7 @@ Decoding approach is ported from Jarom Vogel's
 
 ## Install
 
-1. Copy the folder `procreate-viewer/` (`manifest.json` and `procreate-viewer.js`,
+1. Copy the folder `procreate-viewer/` (`manifest.json` and `procreate-viewer-<hash>.js`,
    from the release zip or from `dist/` after building) into the oCIS web apps directory:
 
    | Setup | Path |
@@ -30,13 +30,17 @@ Decoding approach is ported from Jarom Vogel's
 
    ```
    .../web/assets/apps/procreate-viewer/manifest.json
-   .../web/assets/apps/procreate-viewer/procreate-viewer.js
+   .../web/assets/apps/procreate-viewer/procreate-viewer-<hash>.js
    ```
 
    With Docker, copy into the volume mounted at `/var/lib/ocis`, e.g.
    `docker cp procreate-viewer <ocis-container>:/var/lib/ocis/web/assets/apps/`.
 
 2. Restart oCIS.
+
+To update, delete the old files in that folder, copy in the new ones and restart oCIS.
+The bundle's filename changes with every build, because oCIS tells browsers to cache
+app files for 7 days and a fixed name would leave people running the old version.
 
 3. Click a `.procreate` file in Files. It opens in the viewer. You can also use
    the file's context menu and choose "Open in Procreate Viewer".
