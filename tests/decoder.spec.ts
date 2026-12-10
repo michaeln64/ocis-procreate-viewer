@@ -122,7 +122,7 @@ function compareToThumb(img: { width: number; height: number; pixels: Uint8Clamp
 describe.skipIf(!files.length)('decodeProcreate on real files', () => {
   it.each(files)('%s', async (f) => {
     const bytes = readFileSync(join(dir, f))
-    const decoded = await decodeProcreate(bytes, { yieldEvery: 1e9 })
+    const decoded = await decodeProcreate(bytes)
     if (decoded.isThumbnail) throw decoded.error
     const res = decoded as ProcreateImage
     expect(res.pixels.length).toBe(res.width * res.height * 4)
@@ -164,8 +164,8 @@ describe.skipIf(!files.length)('RangeZip partial loading', () => {
 
     fetched = 0
     requests = 0
-    const remote = await decodeProcreate(new RangeZip(reader, bytes.length), { yieldEvery: 1e9 })
-    const local = await decodeProcreate(bytes, { yieldEvery: 1e9 })
+    const remote = await decodeProcreate(new RangeZip(reader, bytes.length))
+    const local = await decodeProcreate(bytes)
     if (remote.isThumbnail || local.isThumbnail) throw new Error('fell back to thumbnail')
     const r = remote as ProcreateImage
     const l = local as ProcreateImage

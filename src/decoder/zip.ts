@@ -9,11 +9,20 @@
  */
 import { inflateSync, unzipSync } from 'fflate'
 
+export type OnEntry = (name: string, data: Uint8Array) => void | Promise<void>
+export type OnProgress = (loaded: number, total: number) => void
+
 export interface ZipSource {
   /** All entry names in the archive. */
   names(): Promise<string[]>
   /** Fetches the given entries. Missing names are omitted from the result. */
-  read(names: string[], onProgress?: (loaded: number, total: number) => void): Promise<Record<string, Uint8Array>>
+  read(names: string[], onProgress?: OnProgress): Promise<Record<string, Uint8Array>>
+  /**
+   * Like read(), but hands each entry over as soon as its bytes are available,
+   * so callers can decode while the rest is still downloading. Entries arrive
+   * in no particular order. Resolves once every entry has been delivered.
+   */
+  stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress): Promise<void>
 }
 
 /** Zip held fully in memory (e.g. tests, or servers without Range support). */
@@ -39,6 +48,15 @@ export class MemoryZip implements ZipSource {
     const wanted = new Set(names)
     return unzipSync(this.bytes, { filter: (f) => wanted.has(f.name) })
   }
+
+  async stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress) {
+    const all = await this.read(names)
+    const keys = Object.keys(all)
+    for (let i = 0; i < keys.length; i++) {
+      await onEntry(keys[i], all[keys[i]])
+      onProgress?.(i + 1, keys.length)
+    }
+  }
 }
 
 /** Reads bytes [start, end) of the remote file. */
@@ -59,15 +77,26 @@ const LOCAL_SLACK = 512
 const MERGE_GAP = 256 * 1024
 /** Upper bound for one merged request. */
 const MAX_REQUEST = 16 * 1024 * 1024
-const CONCURRENCY = 6
+/** Parallel requests. Browsers multiplex these over one HTTP/2 connection. */
+const DEFAULT_CONCURRENCY = 8
+
+interface Group {
+  start: number
+  end: number
+  entries: Entry[]
+}
 
 export class RangeZip implements ZipSource {
   private entries: Map<string, Entry>
+  private readonly concurrency: number
 
   constructor(
     private readonly readRange: RangeReader,
-    private readonly fileSize: number
-  ) {}
+    private readonly fileSize: number,
+    options: { concurrency?: number } = {}
+  ) {
+    this.concurrency = Math.max(1, Math.min(32, options.concurrency || DEFAULT_CONCURRENCY))
+  }
 
   private async loadDirectory() {
     if (this.entries) return
@@ -149,15 +178,22 @@ export class RangeZip implements ZipSource {
     return [...this.entries.keys()]
   }
 
-  async read(names: string[], onProgress?: (loaded: number, total: number) => void) {
+  async read(names: string[], onProgress?: OnProgress) {
+    const out: Record<string, Uint8Array> = {}
+    await this.stream(names, (name, data) => void (out[name] = data), onProgress)
+    return out
+  }
+
+  async stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress) {
     await this.loadDirectory()
     const wanted = names
       .map((n) => this.entries.get(n))
       .filter(Boolean)
       .sort((a, b) => a.offset - b.offset)
+    if (!wanted.length) return
 
     // Group entries into as few byte ranges as is sensible
-    const groups: { start: number; end: number; entries: Entry[] }[] = []
+    const groups: Group[] = []
     for (const ent of wanted) {
       const start = ent.offset
       const end = Math.min(this.fileSize, ent.offset + LOCAL_HEADER + ent.name.length + LOCAL_SLACK + ent.compSize)
@@ -172,22 +208,21 @@ export class RangeZip implements ZipSource {
 
     const total = groups.reduce((s, g) => s + (g.end - g.start), 0)
     let loaded = 0
-    const out: Record<string, Uint8Array> = {}
-
     let next = 0
+
     const worker = async () => {
       while (next < groups.length) {
         const g = groups[next++]
         const buf = await this.readRange(g.start, g.end)
-        for (const ent of g.entries) {
-          out[ent.name] = this.extract(buf, ent.offset - g.start, ent) ?? (await this.readExact(ent))
-        }
         loaded += g.end - g.start
         onProgress?.(loaded, total)
+        for (const ent of g.entries) {
+          const data = this.extract(buf, ent.offset - g.start, ent) ?? (await this.readExact(ent))
+          await onEntry(ent.name, data)
+        }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, groups.length) }, worker))
-    return out
+    await Promise.all(Array.from({ length: Math.min(this.concurrency, groups.length) }, worker))
   }
 
   /** Fallback when a local header was bigger than LOCAL_SLACK allowed for. */
