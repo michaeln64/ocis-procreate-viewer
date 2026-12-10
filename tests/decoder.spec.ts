@@ -8,7 +8,8 @@
 import { readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { unzipSync, zlibSync, unzlibSync } from 'fflate'
-import { decodeProcreate, ProcreateImage } from '../src/decoder/procreate'
+import { decodeProcreate, ProcreateImage, readProcreateThumbnail } from '../src/decoder/procreate'
+import { RangeZip } from '../src/decoder/zip'
 
 const dir = process.env.PROCREATE_SAMPLES
 const outDir = process.env.PROCREATE_OUT
@@ -139,5 +140,41 @@ describe.skipIf(!files.length)('decodeProcreate on real files', () => {
     console.log(`${f}: ${res.width}x${res.height}, ${res.layerCount} layers, bg=${res.background}, mean diff vs thumbnail=${diff.toFixed(1)}`)
     if (outDir) writeFileSync(join(outDir, f.replace(/\.procreate$/, '.png')), encodePng(res.width, res.height, res.pixels))
     if (thumb) expect(diff).toBeLessThan(25)
+  })
+})
+
+describe.skipIf(!files.length)('RangeZip partial loading', () => {
+  it.each(files)('%s', async (f) => {
+    const bytes = new Uint8Array(readFileSync(join(dir, f)))
+    let fetched = 0
+    let requests = 0
+    const reader = async (start: number, end: number) => {
+      expect(start).toBeGreaterThanOrEqual(0)
+      expect(end).toBeLessThanOrEqual(bytes.length)
+      fetched += end - start
+      requests++
+      return bytes.slice(start, end)
+    }
+
+    const thumbZip = new RangeZip(reader, bytes.length)
+    const thumb = await readProcreateThumbnail(thumbZip)
+    const thumbBytes = fetched
+    const thumbRequests = requests
+    expect(thumb?.subarray(1, 4)).toEqual(new Uint8Array([0x50, 0x4e, 0x47])) // "PNG"
+
+    fetched = 0
+    requests = 0
+    const remote = await decodeProcreate(new RangeZip(reader, bytes.length), { yieldEvery: 1e9 })
+    const local = await decodeProcreate(bytes, { yieldEvery: 1e9 })
+    if (remote.isThumbnail || local.isThumbnail) throw new Error('fell back to thumbnail')
+    const r = remote as ProcreateImage
+    const l = local as ProcreateImage
+    expect([r.width, r.height]).toEqual([l.width, l.height])
+    expect(Buffer.compare(Buffer.from(r.pixels.buffer), Buffer.from(l.pixels.buffer))).toBe(0)
+
+    const mb = (n: number) => (n / 1048576).toFixed(1) + ' MB'
+    console.log(
+      `${f}: file ${mb(bytes.length)} | thumbnail ${(thumbBytes / 1024).toFixed(0)} kB in ${thumbRequests} requests | full image ${mb(fetched)} in ${requests} requests`
+    )
   })
 })
