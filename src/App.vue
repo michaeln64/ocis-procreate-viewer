@@ -2,7 +2,7 @@
   <div class="pcv">
     <div class="pcv-toolbar">
       <span class="pcv-title" :title="title">{{ title }}</span>
-      <span v-if="info" class="pcv-meta">{{ info }}</span>
+      <span v-if="infoText" class="pcv-meta">{{ infoText }}</span>
       <span class="pcv-spacer" />
       <template v-if="ready">
         <button type="button" class="pcv-btn" :title="$gettext('Zoom out')" @click="zoomBy(1 / 1.25)">−</button>
@@ -11,7 +11,13 @@
         </button>
         <button type="button" class="pcv-btn" :title="$gettext('Zoom in')" @click="zoomBy(1.25)">+</button>
         <button type="button" class="pcv-btn" :title="$gettext('Actual size')" @click="actualSize">1:1</button>
-        <button type="button" class="pcv-btn" :title="$gettext('Download as PNG')" @click="downloadPng">
+        <button
+          type="button"
+          class="pcv-btn"
+          :title="$gettext('Download as PNG')"
+          :disabled="loading"
+          @click="downloadPng"
+        >
           {{ $gettext('PNG') }}
         </button>
       </template>
@@ -31,16 +37,31 @@
       @dblclick="onDoubleClick"
     >
       <div v-if="!ready && !error" class="pcv-status">
-        <div>{{ statusText }}</div>
-        <div v-if="progress" class="pcv-progress"><div :style="{ width: progress + '%' }" /></div>
+        <div>{{ $gettext('Opening Procreate file…') }}</div>
       </div>
       <div v-if="error" class="pcv-status pcv-error">{{ error }}</div>
+
       <div
         v-show="ready"
         class="pcv-stage"
-        :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale})` }"
+        :style="{
+          width: outW + 'px',
+          height: outH + 'px',
+          transform: `translate(${tx}px, ${ty}px) scale(${scale})`
+        }"
       >
-        <canvas ref="canvasRef" class="pcv-canvas" :class="{ 'pcv-pixelated': scale >= 2 }" />
+        <!-- Embedded preview, shown until the full-resolution tiles have covered it -->
+        <img v-if="thumbUrl" class="pcv-thumb" :src="thumbUrl" alt="" draggable="false" />
+        <canvas
+          ref="canvasRef"
+          class="pcv-canvas"
+          :class="{ 'pcv-pixelated': scale >= 2 }"
+          :style="{ transform: canvasTransform }"
+        />
+      </div>
+
+      <div v-if="ready && loading" class="pcv-loadbar" :title="loadedText">
+        <div :style="{ width: progress + '%' }" />
       </div>
     </div>
   </div>
@@ -51,8 +72,9 @@ import { computed, defineComponent, inject, nextTick, onBeforeUnmount, PropType,
 import { Resource, SpaceResource } from '@ownclouders/web-client'
 import type { ClientService } from '@ownclouders/web-pkg'
 import { useGettext } from 'vue3-gettext'
-import { decodeProcreate, DecodePhase, DecodeResult, isThumbnail } from './decoder/procreate'
+import { ProcreateInfo, ProcreateTile, streamProcreate } from './decoder/procreate'
 import { remoteZip, resourceSize } from './remote'
+import { placement } from './orient'
 
 // iOS/iPadOS Safari refuses canvases above ~16.7 MP; desktop browsers allow far more.
 const isIOS =
@@ -61,8 +83,8 @@ const isIOS =
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
 const MAX_CANVAS_PIXELS = isIOS ? 16_777_216 : 150_000_000
 
-/** Box-filter downscale of a straight RGBA buffer by an integer factor. */
-function downscale(px: Uint8ClampedArray, w: number, h: number, f: number) {
+/** Box-filter downscale of a straight RGBA tile by a power-of-two factor. */
+function downscaleTile(px: Uint8ClampedArray, w: number, h: number, f: number) {
   const nw = Math.floor(w / f)
   const nh = Math.floor(h / f)
   const out = new Uint8ClampedArray(nw * nh * 4)
@@ -108,51 +130,59 @@ export default defineComponent({
     const viewportRef = ref<HTMLDivElement>()
 
     const ready = ref(false)
+    const loading = ref(false)
     const error = ref<string>(null)
     const notice = ref<string>(null)
     const progress = ref(0)
-    const phase = ref<DecodePhase>('download')
-    const mb = (n: number) => (n / 1048576).toFixed(1)
     const loadedText = ref('')
-    const statusText = computed(() =>
-      unref(phase) === 'download'
-        ? $gettext('Downloading image data…') + (unref(loadedText) ? ` ${unref(loadedText)}` : '')
-        : $gettext('Decoding Procreate file…')
-    )
-    const result = shallowRef<DecodeResult>(null)
-    const imgW = ref(0)
-    const imgH = ref(0)
+    const info = shallowRef<ProcreateInfo>(null)
+    const thumbUrl = ref<string>(null)
+    const thumbOnly = ref(false)
+    const canvasTransform = ref('none')
+    /** Oriented size on screen, in CSS px at 100 % zoom */
+    const outW = ref(0)
+    const outH = ref(0)
     const scale = ref(1)
     const tx = ref(0)
     const ty = ref(0)
     const dragging = ref(false)
 
-    const title = computed(() => {
-      const r = unref(result)
-      return r?.name || props.resource?.name || 'Procreate'
-    })
-    const info = computed(() => {
-      const r = unref(result)
-      if (!r) return ''
-      if (isThumbnail(r)) return $gettext('Thumbnail preview')
-      const parts = [`${r.width} × ${r.height} px`]
-      if (r.layerCount) parts.push(`${r.layerCount} ${r.layerCount === 1 ? $gettext('layer') : $gettext('layers')}`)
+    const mb = (n: number) => (n / 1048576).toFixed(1)
+
+    const title = computed(() => unref(info)?.name || props.resource?.name || 'Procreate')
+    const infoText = computed(() => {
+      const i = unref(info)
+      if (!i) return unref(thumbOnly) ? $gettext('Thumbnail preview') : ''
+      const rotated = i.orientation === 3 || i.orientation === 4
+      const parts = [`${rotated ? i.height : i.width} × ${rotated ? i.width : i.height} px`]
+      if (i.layerCount) parts.push(`${i.layerCount} ${i.layerCount === 1 ? $gettext('layer') : $gettext('layers')}`)
       return parts.join(' · ')
     })
 
     let generation = 0
     let abort: AbortController | null = null
+    /** Scale factor applied to the canvas when the document is too big for this device */
+    let shrink = 1
+
+    const releaseThumb = () => {
+      if (unref(thumbUrl)) URL.revokeObjectURL(unref(thumbUrl))
+      thumbUrl.value = null
+    }
 
     async function render() {
       const gen = ++generation
       abort?.abort()
       abort = new AbortController()
       ready.value = false
+      loading.value = true
       error.value = null
       notice.value = null
       progress.value = 0
-      phase.value = 'download'
       loadedText.value = ''
+      info.value = null
+      thumbOnly.value = false
+      releaseThumb()
+      shrink = 1
 
       let source: ArrayBuffer | ReturnType<typeof remoteZip>
       if (props.localFile) {
@@ -160,66 +190,99 @@ export default defineComponent({
       } else if (props.space && props.resource?.path && resourceSize(props.resource)) {
         source = remoteZip(clientService, props.space, props.resource.path, resourceSize(props.resource), abort.signal)
       } else {
+        loading.value = false
         return
       }
 
+      let ctx: CanvasRenderingContext2D | null = null
+      let thumbPng: Uint8Array | null = null
+
       try {
-        const res = await decodeProcreate(source, {
-          onProgress: (p, d, t) => {
+        await streamProcreate(source, {
+          signal: abort.signal,
+          flatten: true,
+          onThumbnail: (png) => {
             if (gen !== generation) return
-            phase.value = p
+            thumbPng = png
+            thumbUrl.value = URL.createObjectURL(new Blob([png as BlobPart], { type: 'image/png' }))
+          },
+          onInfo: (i) => {
+            if (gen !== generation) return
+            info.value = i
+            let w = i.width
+            let h = i.height
+            while ((w * h) / (shrink * shrink) > MAX_CANVAS_PIXELS) shrink *= 2
+            if (shrink > 1) {
+              w = Math.floor(w / shrink)
+              h = Math.floor(h / shrink)
+              notice.value = $gettext('Large canvas: shown at reduced resolution on this device.')
+            }
+            const o = placement(w, h, i.orientation, i.flipH, i.flipV)
+            outW.value = o.outW
+            outH.value = o.outH
+            canvasTransform.value = o.css
+            const canvas = unref(canvasRef)
+            canvas.width = w
+            canvas.height = h
+            ctx = canvas.getContext('2d')
+            ready.value = true
+            nextTick().then(fit)
+          },
+          onTile: (t: ProcreateTile) => {
+            if (gen !== generation || !ctx) return
+            let { pixels, width, height } = t
+            if (shrink > 1) ({ pixels, width, height } = downscaleTile(pixels, width, height, shrink))
+            if (!width || !height) return
+            ctx.putImageData(
+              new ImageData(pixels as Uint8ClampedArray<ArrayBuffer>, width, height),
+              t.x / shrink,
+              t.y / shrink
+            )
+          },
+          onProgress: (d, t) => {
+            if (gen !== generation) return
             progress.value = Math.round((d / t) * 100)
-            if (p === 'download') loadedText.value = `${mb(d)} / ${mb(t)} MB`
+            loadedText.value = `${mb(d)} / ${mb(t)} MB`
           }
         })
         if (gen !== generation) return
-        result.value = res
-        await nextTick()
-        const canvas = unref(canvasRef)
-
-        if (isThumbnail(res)) {
+        // every tile has been painted; the preview underneath is no longer needed
+        releaseThumb()
+        loading.value = false
+      } catch (e) {
+        if (gen !== generation || (e as Error)?.name === 'AbortError') return
+        console.error('[procreate-viewer]', e)
+        loading.value = false
+        if (thumbPng && !unref(info)) {
+          // Can't decode the image, but we have Procreate's own preview
+          thumbOnly.value = true
           notice.value = $gettext(
             'This file uses a format the viewer could not fully decode, so its embedded thumbnail is shown instead.'
           )
-          const bmp = await createImageBitmap(new Blob([res.png as BlobPart], { type: 'image/png' }))
-          canvas.width = bmp.width
-          canvas.height = bmp.height
-          canvas.getContext('2d').drawImage(bmp, 0, 0)
-          bmp.close()
-        } else {
-          let { pixels, width, height } = res
-          if (width * height > MAX_CANVAS_PIXELS) {
-            const f = Math.ceil(Math.sqrt((width * height) / MAX_CANVAS_PIXELS))
-            ;({ pixels, width, height } = downscale(pixels, width, height, f))
-            notice.value = $gettext('Large canvas: shown at reduced resolution on this device.')
+          try {
+            const bmp = await createImageBitmap(new Blob([thumbPng as BlobPart], { type: 'image/png' }))
+            if (gen !== generation) return
+            const canvas = unref(canvasRef)
+            canvas.width = bmp.width
+            canvas.height = bmp.height
+            canvas.getContext('2d').drawImage(bmp, 0, 0)
+            bmp.close()
+            outW.value = canvas.width
+            outH.value = canvas.height
+            canvasTransform.value = 'none'
+            releaseThumb()
+            ready.value = true
+            await nextTick()
+            fit()
+            return
+          } catch {
+            /* fall through to the error below */
           }
-          // Flatten onto the canvas background colour, like a Procreate export does.
-          const bg = res.background
-          if (bg) {
-            for (let i = 0; i < pixels.length; i += 4) {
-              const a = pixels[i + 3]
-              if (a === 255) continue
-              const k = a / 255
-              pixels[i] = pixels[i] * k + bg[0] * (1 - k)
-              pixels[i + 1] = pixels[i + 1] * k + bg[1] * (1 - k)
-              pixels[i + 2] = pixels[i + 2] * k + bg[2] * (1 - k)
-              pixels[i + 3] = 255
-            }
-          }
-          canvas.width = width
-          canvas.height = height
-          canvas.getContext('2d').putImageData(new ImageData(pixels as Uint8ClampedArray<ArrayBuffer>, width, height), 0, 0)
-          // Free the big buffers; the canvas owns the pixels now.
-          result.value = { ...res, pixels: new Uint8ClampedArray(0) }
         }
-        imgW.value = canvas.width
-        imgH.value = canvas.height
-        ready.value = true
-        await nextTick()
-        fit()
-      } catch (e) {
-        console.error('[procreate-viewer]', e)
-        if (gen === generation) {
+        if (unref(info)) {
+          // Some tiles are missing; keep what we have
+          notice.value = $gettext('Some of the image could not be decoded.') + ` (${(e as Error)?.message ?? e})`
+        } else {
           error.value = $gettext('Could not open this Procreate file.') + ` (${(e as Error)?.message ?? e})`
         }
       }
@@ -236,12 +299,12 @@ export default defineComponent({
 
     function fit() {
       const vp = unref(viewportRef)
-      if (!vp || !unref(imgW)) return
+      if (!vp || !unref(outW)) return
       const pad = 24
-      const s = Math.min((vp.clientWidth - pad) / unref(imgW), (vp.clientHeight - pad) / unref(imgH), 1)
+      const s = Math.min((vp.clientWidth - pad) / unref(outW), (vp.clientHeight - pad) / unref(outH), 1)
       scale.value = clampScale(s)
-      tx.value = (vp.clientWidth - unref(imgW) * unref(scale)) / 2
-      ty.value = (vp.clientHeight - unref(imgH) * unref(scale)) / 2
+      tx.value = (vp.clientWidth - unref(outW) * unref(scale)) / 2
+      ty.value = (vp.clientHeight - unref(outH) * unref(scale)) / 2
     }
 
     function zoomAt(factor: number, cx: number, cy: number) {
@@ -319,7 +382,7 @@ export default defineComponent({
     function onDoubleClick(e: MouseEvent) {
       if (!unref(ready)) return
       const vp = unref(viewportRef)
-      const fitScale = Math.min((vp.clientWidth - 24) / unref(imgW), (vp.clientHeight - 24) / unref(imgH), 1)
+      const fitScale = Math.min((vp.clientWidth - 24) / unref(outW), (vp.clientHeight - 24) / unref(outH), 1)
       if (Math.abs(unref(scale) - fitScale) < 0.01) {
         const rect = vp.getBoundingClientRect()
         zoomAt(1 / unref(scale), e.clientX - rect.left, e.clientY - rect.top)
@@ -333,13 +396,26 @@ export default defineComponent({
     onBeforeUnmount(() => {
       generation++
       abort?.abort()
+      releaseThumb()
       window.removeEventListener('resize', onResize)
     })
 
+    /** Draws the stored canvas onto a new one in screen orientation. */
+    function orientedCanvas(): HTMLCanvasElement {
+      const src = unref(canvasRef)
+      const i = unref(info)
+      const out = document.createElement('canvas')
+      out.width = unref(outW)
+      out.height = unref(outH)
+      const ctx = out.getContext('2d')
+      if (i) ctx.setTransform(...placement(src.width, src.height, i.orientation, i.flipH, i.flipV).matrix)
+      ctx.drawImage(src, 0, 0)
+      return out
+    }
+
     function downloadPng() {
-      const canvas = unref(canvasRef)
       const base = (props.resource?.name || unref(title) || 'procreate').replace(/\.procreate$/i, '')
-      canvas.toBlob((blob) => {
+      orientedCanvas().toBlob((blob) => {
         if (!blob) return
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
@@ -356,12 +432,17 @@ export default defineComponent({
       canvasRef,
       viewportRef,
       ready,
+      loading,
       error,
       notice,
       progress,
-      statusText,
+      loadedText,
       title,
-      info,
+      infoText,
+      thumbUrl,
+      canvasTransform,
+      outW,
+      outH,
       scale,
       tx,
       ty,
@@ -427,8 +508,13 @@ export default defineComponent({
     font: inherit;
     cursor: pointer;
 
-    &:hover {
+    &:hover:not(:disabled) {
       background: rgba(127, 127, 127, 0.15);
+    }
+
+    &:disabled {
+      opacity: 0.5;
+      cursor: default;
     }
   }
 
@@ -464,6 +550,7 @@ export default defineComponent({
     left: 0;
     transform-origin: 0 0;
     will-change: transform;
+    overflow: hidden;
     // checkerboard so transparent areas are visible
     background-color: #fff;
     background-image: linear-gradient(45deg, #ddd 25%, transparent 25%),
@@ -475,8 +562,21 @@ export default defineComponent({
     box-shadow: 0 2px 16px rgba(0, 0, 0, 0.25);
   }
 
-  &-canvas {
+  &-thumb {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     display: block;
+    pointer-events: none;
+  }
+
+  &-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
+    transform-origin: 0 0;
   }
 
   &-pixelated {
@@ -499,13 +599,14 @@ export default defineComponent({
     color: var(--oc-color-swatch-danger-default, #c00);
   }
 
-  &-progress {
-    width: 240px;
-    max-width: 80%;
-    height: 6px;
-    border-radius: 3px;
+  &-loadbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 3px;
     background: rgba(127, 127, 127, 0.25);
-    overflow: hidden;
+    pointer-events: none;
 
     div {
       height: 100%;

@@ -11,6 +11,8 @@ apart from two static files.
 - Download as PNG
 - Thumbnails for `.procreate` files in the file list (list and tiles view)
 - Downloads only the parts of the file it needs: the image data, not the other layers or the timelapse video. In tests this cut a 116 MB file to about 22 MB, and a thumbnail costs about 0.6 MB.
+- Shows the embedded preview straight away and paints the full-resolution tiles over it as they arrive, so large files are usable while they load
+- Rotated or flipped canvases are shown with a transform instead of copying the whole image, which keeps memory low on big canvases
 - Falls back to the file's embedded thumbnail if a future format can't be decoded
 
 Decoding approach is ported from Jarom Vogel's
