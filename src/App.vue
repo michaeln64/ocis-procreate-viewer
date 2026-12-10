@@ -31,7 +31,7 @@
       @dblclick="onDoubleClick"
     >
       <div v-if="!ready && !error" class="pcv-status">
-        <div>{{ $gettext('Decoding Procreate file…') }}</div>
+        <div>{{ statusText }}</div>
         <div v-if="progress" class="pcv-progress"><div :style="{ width: progress + '%' }" /></div>
       </div>
       <div v-if="error" class="pcv-status pcv-error">{{ error }}</div>
@@ -47,10 +47,12 @@
 </template>
 
 <script lang="ts">
-import { computed, defineComponent, nextTick, onBeforeUnmount, PropType, ref, shallowRef, unref, watch } from 'vue'
-import { Resource } from '@ownclouders/web-client'
+import { computed, defineComponent, inject, nextTick, onBeforeUnmount, PropType, ref, shallowRef, unref, watch } from 'vue'
+import { Resource, SpaceResource } from '@ownclouders/web-client'
+import type { ClientService } from '@ownclouders/web-pkg'
 import { useGettext } from 'vue3-gettext'
-import { decodeProcreate, DecodeResult, isThumbnail } from './decoder/procreate'
+import { decodeProcreate, DecodePhase, DecodeResult, isThumbnail } from './decoder/procreate'
+import { remoteZip, resourceSize } from './remote'
 
 // iOS/iPadOS Safari refuses canvases above ~16.7 MP; desktop browsers allow far more.
 const isIOS =
@@ -93,11 +95,15 @@ export default defineComponent({
   name: 'ProcreateViewer',
   inheritAttrs: false,
   props: {
-    currentContent: { type: [ArrayBuffer, Uint8Array, Object] as PropType<ArrayBuffer>, required: false, default: null },
-    resource: { type: Object as PropType<Resource>, required: true }
+    space: { type: Object as PropType<SpaceResource>, required: false, default: null },
+    resource: { type: Object as PropType<Resource>, required: true },
+    /** Only used by the local dev harness: the whole file, already in memory. */
+    localFile: { type: Object as PropType<ArrayBuffer>, required: false, default: null }
   },
   setup(props) {
     const { $gettext } = useGettext()
+    // same as web-pkg's useClientService(), without pulling web-pkg into the dev harness
+    const clientService = inject<ClientService>('$clientService', null)
     const canvasRef = ref<HTMLCanvasElement>()
     const viewportRef = ref<HTMLDivElement>()
 
@@ -105,6 +111,14 @@ export default defineComponent({
     const error = ref<string>(null)
     const notice = ref<string>(null)
     const progress = ref(0)
+    const phase = ref<DecodePhase>('download')
+    const mb = (n: number) => (n / 1048576).toFixed(1)
+    const loadedText = ref('')
+    const statusText = computed(() =>
+      unref(phase) === 'download'
+        ? $gettext('Downloading image data…') + (unref(loadedText) ? ` ${unref(loadedText)}` : '')
+        : $gettext('Decoding Procreate file…')
+    )
     const result = shallowRef<DecodeResult>(null)
     const imgW = ref(0)
     const imgH = ref(0)
@@ -127,19 +141,35 @@ export default defineComponent({
     })
 
     let generation = 0
+    let abort: AbortController | null = null
 
-    async function render(content: ArrayBuffer) {
+    async function render() {
       const gen = ++generation
+      abort?.abort()
+      abort = new AbortController()
       ready.value = false
       error.value = null
       notice.value = null
       progress.value = 0
-      if (!content) return
+      phase.value = 'download'
+      loadedText.value = ''
+
+      let source: ArrayBuffer | ReturnType<typeof remoteZip>
+      if (props.localFile) {
+        source = props.localFile
+      } else if (props.space && props.resource?.path && resourceSize(props.resource)) {
+        source = remoteZip(clientService, props.space, props.resource.path, resourceSize(props.resource), abort.signal)
+      } else {
+        return
+      }
 
       try {
-        const res = await decodeProcreate(content, {
-          onProgress: (d, t) => {
-            if (gen === generation) progress.value = Math.round((d / t) * 100)
+        const res = await decodeProcreate(source, {
+          onProgress: (p, d, t) => {
+            if (gen !== generation) return
+            phase.value = p
+            progress.value = Math.round((d / t) * 100)
+            if (p === 'download') loadedText.value = `${mb(d)} / ${mb(t)} MB`
           }
         })
         if (gen !== generation) return
@@ -196,8 +226,8 @@ export default defineComponent({
     }
 
     watch(
-      () => props.currentContent,
-      (c) => render(c as ArrayBuffer),
+      () => [props.localFile, props.space, props.resource?.id, props.resource?.etag],
+      () => render(),
       { immediate: true }
     )
 
@@ -302,6 +332,7 @@ export default defineComponent({
     window.addEventListener('resize', onResize)
     onBeforeUnmount(() => {
       generation++
+      abort?.abort()
       window.removeEventListener('resize', onResize)
     })
 
@@ -328,6 +359,7 @@ export default defineComponent({
       error,
       notice,
       progress,
+      statusText,
       title,
       info,
       scale,

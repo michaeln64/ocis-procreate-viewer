@@ -2,6 +2,7 @@ import { AppWrapperRoute, defineWebApplication } from '@ownclouders/web-pkg'
 import { useGettext } from 'vue3-gettext'
 import ProcreateViewer from './App.vue'
 import translations from '../l10n/translations.json'
+import { setupProcreateThumbnails } from './thumbnails'
 
 const applicationId = 'procreate-viewer'
 
@@ -9,15 +10,15 @@ export default defineWebApplication({
   setup() {
     const { $gettext } = useGettext()
 
+    // Show embedded previews for .procreate files in the file list
+    setupProcreateThumbnails()
+
     const routes = [
       {
         name: applicationId,
         path: '/:driveAliasAndItem(.*)?',
-        component: AppWrapperRoute(ProcreateViewer, {
-          applicationId,
-          // .procreate files are zips; hand the viewer the raw bytes
-          fileContentOptions: { responseType: 'arraybuffer' }
-        }),
+        // The viewer fetches only the parts of the file it needs itself
+        component: AppWrapperRoute(ProcreateViewer, { applicationId }),
         meta: {
           authContext: 'hybrid',
           title: $gettext('Procreate Viewer'),

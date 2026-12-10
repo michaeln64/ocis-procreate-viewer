@@ -7,7 +7,7 @@
  * and one folder per layer full of `col~row.chunk` tiles. We rebuild the
  * flattened image from the "composite" layer's tiles.
  */
-import { unzipSync } from 'fflate'
+import { MemoryZip, ZipSource } from './zip'
 import { KeyedArchive, PlistValue } from './bplist'
 import { lzo1xDecompress } from './lzo'
 import { lz4Decompress } from './lz4'
@@ -39,8 +39,11 @@ export function isThumbnail(r: DecodeResult): r is ProcreateThumbnail {
   return r.isThumbnail === true
 }
 
+export type DecodePhase = 'download' | 'decode'
+
 export interface DecodeOptions {
-  onProgress?: (done: number, total: number) => void
+  /** Download progress is in bytes, decode progress in tiles. */
+  onProgress?: (phase: DecodePhase, done: number, total: number) => void
   /** Yield to the event loop every N tiles so the UI stays responsive. */
   yieldEvery?: number
 }
@@ -135,16 +138,29 @@ function parseBackground(archive: KeyedArchive): [number, number, number, number
 
 const tick = () => new Promise<void>((r) => setTimeout(r, 0))
 
+const toSource = (file: ArrayBuffer | Uint8Array | ZipSource): ZipSource =>
+  file instanceof Uint8Array
+    ? new MemoryZip(file)
+    : file instanceof ArrayBuffer
+      ? new MemoryZip(new Uint8Array(file))
+      : file
+
+/** Fetches only the small preview PNG Procreate embeds in every file. */
+export async function readProcreateThumbnail(
+  file: ArrayBuffer | Uint8Array | ZipSource
+): Promise<Uint8Array | null> {
+  const res = await toSource(file).read([THUMBNAIL_PATH])
+  return res[THUMBNAIL_PATH] ?? null
+}
+
 export async function decodeProcreate(
-  file: ArrayBuffer | Uint8Array,
+  file: ArrayBuffer | Uint8Array | ZipSource,
   options: DecodeOptions = {}
 ): Promise<DecodeResult> {
-  const bytes = file instanceof Uint8Array ? file : new Uint8Array(file)
+  const zip = toSource(file)
   const { onProgress, yieldEvery = 32 } = options
 
-  const meta = unzipSync(bytes, {
-    filter: (f) => f.name === 'Document.archive' || f.name === THUMBNAIL_PATH
-  })
+  const meta = await zip.read(['Document.archive', THUMBNAIL_PATH])
   if (!meta['Document.archive']) {
     throw new Error('This does not look like a .procreate file (no Document.archive)')
   }
@@ -170,9 +186,10 @@ export async function decodeProcreate(
     const uuid = archive.get<string>(composite, 'UUID')
     if (!uuid) throw new Error('Document has no composite layer')
 
-    const tiles = unzipSync(bytes, { filter: (f) => f.name.startsWith(uuid + '/') })
-    const names = Object.keys(tiles).filter((n) => CHUNK_RE.test(n))
-    if (!names.length) throw new Error('Composite layer has no tiles')
+    const tileNames = (await zip.names()).filter((n) => n.startsWith(uuid + '/') && CHUNK_RE.test(n))
+    if (!tileNames.length) throw new Error('Composite layer has no tiles')
+    const tiles = await zip.read(tileNames, (d, t) => onProgress?.('download', d, t))
+    const names = Object.keys(tiles)
 
     const columns = Math.ceil(width / tileSize)
     const rows = Math.ceil(height / tileSize)
@@ -214,7 +231,7 @@ export async function decodeProcreate(
         }
       }
       done++
-      onProgress?.(done, names.length)
+      onProgress?.('decode', done, names.length)
       if (done % yieldEvery === 0) await tick()
     }
 

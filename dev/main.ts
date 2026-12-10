@@ -7,6 +7,6 @@ const file = new URLSearchParams(location.search).get('file') || 'reference.proc
 const content = ref<ArrayBuffer>(null)
 fetch(`/samples/${file}`).then((r) => r.arrayBuffer()).then((b) => (content.value = b))
 
-createApp({ render: () => h(App, { currentContent: content.value, resource: { name: file } as any }) })
+createApp({ render: () => h(App, { localFile: content.value, resource: { name: file } as any }) })
   .use(createGettext({ translations: {}, silent: true }))
   .mount('#app')
