@@ -7,43 +7,10 @@
  * and one folder per layer full of `col~row.chunk` tiles. We rebuild the
  * flattened image from the "composite" layer's tiles.
  */
-import { MemoryZip, ZipSource } from './zip'
+import { ZipSource } from './zip'
 import { KeyedArchive, PlistValue } from './bplist'
 import { lzo1xDecompress } from './lzo'
 import { lz4Decompress } from './lz4'
-
-export interface ProcreateImage {
-  name: string | null
-  width: number
-  height: number
-  /** Straight (non-premultiplied) RGBA, row-major, top-left origin, already oriented. */
-  pixels: Uint8ClampedArray
-  layerCount: number
-  /** Canvas background colour, or null if hidden / not set. */
-  background: [number, number, number, number] | null
-  /** True when the composite could not be decoded and we fell back to the embedded thumbnail. */
-  isThumbnail: false
-}
-
-export interface ProcreateThumbnail {
-  name: string | null
-  isThumbnail: true
-  /** PNG bytes from QuickLook/Thumbnail.png */
-  png: Uint8Array
-  error: unknown
-}
-
-export type DecodeResult = ProcreateImage | ProcreateThumbnail
-
-export function isThumbnail(r: DecodeResult): r is ProcreateThumbnail {
-  return r.isThumbnail === true
-}
-
-export interface DecodeOptions {
-  /** Download progress, in bytes. */
-  onProgress?: (loaded: number, total: number) => void
-  signal?: AbortSignal
-}
 
 /** Facts about the document, available before any tile has been decoded. */
 export interface ProcreateInfo {
@@ -54,7 +21,6 @@ export interface ProcreateInfo {
   tileSize: number
   columns: number
   rows: number
-  tileCount: number
   /** 1 = upright, 2 = 180°, 3 = rotated 90° counter-clockwise, 4 = 90° clockwise. */
   orientation: number
   flipH: boolean
@@ -64,7 +30,11 @@ export interface ProcreateInfo {
   background: [number, number, number, number] | null
 }
 
-/** One decoded tile in stored (unrotated) canvas coordinates, top-left origin, straight alpha. */
+/**
+ * One decoded tile in stored (unrotated) canvas coordinates, top-left origin,
+ * straight alpha. `pixels` is reused for the next tile: use or copy it before
+ * onTile returns.
+ */
 export interface ProcreateTile {
   x: number
   y: number
@@ -86,82 +56,59 @@ export interface StreamOptions {
   /** Hand control back to the browser after this many ms of decoding (0 = never). */
   yieldAfterMs?: number
 }
-
 const THUMBNAIL_PATH = 'QuickLook/Thumbnail.png'
-const CHUNK_RE = /(\d+)~(\d+)\.(chunk|lz4)$/
+const ARCHIVE_PATH = 'Document.archive'
+/** `<col>~<row>.chunk` (LZO) or `.lz4`, inside the layer's folder. Bounded, so long names can't slow it down. */
+const CHUNK_RE = /^(\d{1,6})~(\d{1,6})\.(chunk|lz4)$/
 
-function parseSize(s: string): [number, number] {
-  const m = /\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}/.exec(s || '')
-  if (!m) throw new Error(`Unrecognised canvas size: ${s}`)
-  return [Math.round(Number(m[1])), Math.round(Number(m[2]))]
+// Limits for values read from the file, so a damaged or hostile file can't
+// make the browser allocate absurd amounts of memory.
+const MAX_SIDE = 65535
+const MIN_TILE = 16
+const MAX_TILE = 2048
+/** Procreate's previews are about 1000 px; anything far bigger is not a real preview. */
+const MAX_THUMBNAIL_SIDE = 4096
+const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+
+function parseSize(s: PlistValue): [number, number] {
+  const m = /^\{\s*(\d{1,6}(?:\.\d{1,6})?)\s*,\s*(\d{1,6}(?:\.\d{1,6})?)\s*\}$/.exec(String(s ?? ''))
+  const w = m ? Math.round(Number(m[1])) : 0
+  const h = m ? Math.round(Number(m[2])) : 0
+  if (!(w >= 1 && w <= MAX_SIDE && h >= 1 && h <= MAX_SIDE)) throw new Error('Unsupported canvas size')
+  return [w, h]
 }
 
 function asBool(v: PlistValue): boolean {
   return v === true || v === 1
 }
 
-function decompressTile(data: Uint8Array, size: number, isLz4: boolean): Uint8Array {
-  if (data.length === size) return data // stored uncompressed
+/** Width and height from a PNG header, or null if this isn't a PNG of a sensible size. */
+export function pngSize(png: Uint8Array): { width: number; height: number } | null {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  if (png.length < 24 || sig.some((b, i) => png[i] !== b)) return null
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength)
+  const width = dv.getUint32(16)
+  const height = dv.getUint32(20)
+  if (!width || !height || width > MAX_THUMBNAIL_SIDE || height > MAX_THUMBNAIL_SIDE) return null
+  return { width, height }
+}
+
+const usablePng = (png: Uint8Array | undefined) => (png && pngSize(png) ? png : null)
+
+/** Decompresses into `out` (exactly the tile's size); returns the tile's raw bytes. */
+function decompressTile(data: Uint8Array, out: Uint8Array, isLz4: boolean): Uint8Array {
+  if (data.length === out.length) return data // stored uncompressed
   const attempts = isLz4 ? [lz4Decompress, lzo1xDecompress] : [lzo1xDecompress, lz4Decompress]
   let lastErr: unknown
   for (const fn of attempts) {
     try {
-      return fn(data, size)
+      return fn(data, out.length, out)
     } catch (e) {
       lastErr = e
     }
   }
   throw lastErr
-}
-
-/** Rotate / flip a straight RGBA buffer according to Procreate's orientation flags. */
-export function orient(
-  src: Uint8ClampedArray,
-  w: number,
-  h: number,
-  orientation: number,
-  flipH: boolean,
-  flipV: boolean
-): { pixels: Uint8ClampedArray; width: number; height: number } {
-  // Same rules as ProcreateViewer: 3 = rotate 90° CCW, 4 = 90° CW, 2 = 180°.
-  // Horizontal/vertical flips swap meaning when the canvas is rotated by 90°.
-  const rotated = orientation === 3 || orientation === 4
-  const outW = rotated ? h : w
-  const outH = rotated ? w : h
-  const fx = rotated ? flipV : flipH
-  const fy = rotated ? flipH : flipV
-  if (orientation !== 2 && orientation !== 3 && orientation !== 4 && !fx && !fy) {
-    return { pixels: src, width: w, height: h }
-  }
-  const out = new Uint8ClampedArray(outW * outH * 4)
-  const s32 = new Uint32Array(src.buffer, src.byteOffset, w * h)
-  const o32 = new Uint32Array(out.buffer)
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let nx: number, ny: number
-      switch (orientation) {
-        case 3: // 90° counter-clockwise
-          nx = y
-          ny = w - 1 - x
-          break
-        case 4: // 90° clockwise
-          nx = h - 1 - y
-          ny = x
-          break
-        case 2:
-          nx = w - 1 - x
-          ny = h - 1 - y
-          break
-        default:
-          nx = x
-          ny = y
-      }
-      if (fx) nx = outW - 1 - nx
-      if (fy) ny = outH - 1 - ny
-      o32[ny * outW + nx] = s32[y * w + x]
-    }
-  }
-  return { pixels: out, width: outW, height: outH }
 }
 
 function parseBackground(archive: KeyedArchive): [number, number, number, number] | null {
@@ -182,40 +129,33 @@ const tick = () =>
     else setTimeout(r, 0)
   })
 
-const toSource = (file: ArrayBuffer | Uint8Array | ZipSource): ZipSource =>
-  file instanceof Uint8Array
-    ? new MemoryZip(file)
-    : file instanceof ArrayBuffer
-      ? new MemoryZip(new Uint8Array(file))
-      : file
-
 /** Fetches only the small preview PNG Procreate embeds in every file. */
-export async function readProcreateThumbnail(
-  file: ArrayBuffer | Uint8Array | ZipSource
-): Promise<Uint8Array | null> {
-  const res = await toSource(file).read([THUMBNAIL_PATH])
-  return res[THUMBNAIL_PATH] ?? null
+export async function readProcreateThumbnail(zip: ZipSource): Promise<Uint8Array | null> {
+  const res = await zip.read([THUMBNAIL_PATH], MAX_THUMBNAIL_BYTES)
+  return usablePng(res[THUMBNAIL_PATH])
 }
 
 function parseInfo(archive: KeyedArchive): ProcreateInfo {
   const root = archive.root
-  const [width, height] = parseSize(archive.get<string>(root, 'size'))
+  const [width, height] = parseSize(archive.get(root, 'size'))
   const tileSize = Number(archive.get(root, 'tileSize')) || 256
+  if (!Number.isInteger(tileSize) || tileSize < MIN_TILE || tileSize > MAX_TILE) {
+    throw new Error('Unsupported tile size')
+  }
+  const orientation = Number(archive.get(root, 'orientation'))
+  const name = archive.get(root, 'name')
   const layers = archive.get<PlistValue>(root, 'unwrappedLayers')
   const layerList = Array.isArray(layers)
     ? layers
     : archive.get<PlistValue[]>(layers as Record<string, PlistValue>, 'NS.objects')
-  const columns = Math.ceil(width / tileSize)
-  const rows = Math.ceil(height / tileSize)
   return {
-    name: archive.get<string>(root, 'name'),
+    name: typeof name === 'string' ? name : null,
     width,
     height,
     tileSize,
-    columns,
-    rows,
-    tileCount: columns * rows,
-    orientation: Number(archive.get(root, 'orientation')) || 1,
+    columns: Math.ceil(width / tileSize),
+    rows: Math.ceil(height / tileSize),
+    orientation: [1, 2, 3, 4].includes(orientation) ? orientation : 1,
     flipH: asBool(archive.get(root, 'flippedHorizontally')),
     flipV: asBool(archive.get(root, 'flippedVertically')),
     layerCount: Array.isArray(layerList) ? layerList.length : 0,
@@ -226,10 +166,9 @@ function parseInfo(archive: KeyedArchive): ProcreateInfo {
 /**
  * Turns a raw tile (bottom-up, premultiplied RGBA as Procreate stores it) into
  * top-down straight-alpha RGBA ready for a canvas, optionally flattened onto
- * a background colour.
+ * a background colour. Writes every byte of `out`.
  */
-function convertTile(raw: Uint8Array, tw: number, th: number, bg: number[] | null): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(tw * th * 4)
+function convertTile(raw: Uint8Array, tw: number, th: number, bg: number[] | null, out: Uint8ClampedArray) {
   const rowBytes = tw * 4
   for (let j = 0; j < th; j++) {
     let src = (th - 1 - j) * rowBytes
@@ -254,11 +193,12 @@ function convertTile(raw: Uint8Array, tw: number, th: number, bg: number[] | nul
     } else {
       for (; dst < end; dst += 4, src += 4) {
         const a = raw[src + 3]
-        if (a === 0) continue
         if (a === 255) {
           out[dst] = raw[src]
           out[dst + 1] = raw[src + 1]
           out[dst + 2] = raw[src + 2]
+        } else if (a === 0) {
+          out[dst] = out[dst + 1] = out[dst + 2] = 0
         } else {
           const k = 255 / a
           out[dst] = raw[src] * k
@@ -269,7 +209,6 @@ function convertTile(raw: Uint8Array, tw: number, th: number, bg: number[] | nul
       }
     }
   }
-  return out
 }
 
 /**
@@ -278,30 +217,28 @@ function convertTile(raw: Uint8Array, tw: number, th: number, bg: number[] | nul
  * Throws if the composite cannot be decoded (callers can keep showing the
  * thumbnail they were given).
  */
-export async function streamProcreate(
-  file: ArrayBuffer | Uint8Array | ZipSource,
-  options: StreamOptions = {}
-): Promise<ProcreateInfo> {
-  const zip = toSource(file)
+export async function streamProcreate(zip: ZipSource, options: StreamOptions = {}): Promise<ProcreateInfo> {
   const { onThumbnail, onInfo, onTile, onProgress, flatten = false, signal, yieldAfterMs = 8 } = options
   const checkAbort = () => {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   }
 
-  const meta = await zip.read(['Document.archive', THUMBNAIL_PATH])
+  const meta = await zip.read([ARCHIVE_PATH, THUMBNAIL_PATH], MAX_ARCHIVE_BYTES)
   checkAbort()
-  if (meta[THUMBNAIL_PATH]) onThumbnail?.(meta[THUMBNAIL_PATH])
-  if (!meta['Document.archive']) {
+  const thumbnail = usablePng(meta[THUMBNAIL_PATH])
+  if (thumbnail) onThumbnail?.(thumbnail)
+  if (!meta[ARCHIVE_PATH]) {
     throw new Error('This does not look like a .procreate file (no Document.archive)')
   }
 
-  const archive = new KeyedArchive(meta['Document.archive'])
+  const archive = new KeyedArchive(meta[ARCHIVE_PATH])
   const info = parseInfo(archive)
   const composite = archive.get<Record<string, PlistValue>>(archive.root, 'composite')
-  const uuid = archive.get<string>(composite, 'UUID')
-  if (!uuid) throw new Error('Document has no composite layer')
+  const uuid = archive.get(composite, 'UUID')
+  if (typeof uuid !== 'string' || !uuid) throw new Error('Document has no composite layer')
 
-  const tileNames = (await zip.names()).filter((n) => n.startsWith(uuid + '/') && CHUNK_RE.test(n))
+  const prefix = uuid + '/'
+  const tileNames = (await zip.names()).filter((n) => n.startsWith(prefix) && CHUNK_RE.test(n.slice(prefix.length)))
   checkAbort()
   if (!tileNames.length) throw new Error('Composite layer has no tiles')
   onInfo?.(info)
@@ -310,26 +247,33 @@ export async function streamProcreate(
   const diffX = columns * tileSize - width
   const diffY = rows * tileSize - height
   const bg = flatten && info.background ? info.background : null
+  // Every tile is decoded into the same two buffers, which keeps memory flat
+  // instead of leaving two discarded buffers per tile for the garbage collector
+  const rawBuffer = new Uint8Array(tileSize * tileSize * 4)
+  const pixelBuffer = new Uint8ClampedArray(tileSize * tileSize * 4)
   let lastYield = performance.now()
 
   await zip.stream(
     tileNames,
     async (name, data) => {
       checkAbort()
-      const [, c, r, ext] = CHUNK_RE.exec(name)
+      const [, c, r, ext] = CHUNK_RE.exec(name.slice(prefix.length))
       const col = Number(c)
       const row = Number(r)
       if (col >= columns || row >= rows) return
       const tw = col === columns - 1 ? tileSize - diffX : tileSize
       const th = row === rows - 1 ? tileSize - diffY : tileSize
-      const raw = decompressTile(data, tw * th * 4, ext === 'lz4')
+      const bytes = tw * th * 4
+      const raw = decompressTile(data, rawBuffer.subarray(0, bytes), ext === 'lz4')
+      const pixels = pixelBuffer.subarray(0, bytes)
+      convertTile(raw, tw, th, bg, pixels)
       onTile?.({
         x: col * tileSize,
         // tile rows count up from the bottom edge of the canvas
         y: height - (row * tileSize + th),
         width: tw,
         height: th,
-        pixels: convertTile(raw, tw, th, bg)
+        pixels
       })
       if (yieldAfterMs > 0 && performance.now() - lastYield > yieldAfterMs) {
         await tick()
@@ -340,52 +284,4 @@ export async function streamProcreate(
   )
   checkAbort()
   return info
-}
-
-/**
- * Decodes the whole image into one oriented RGBA buffer. Falls back to the
- * embedded thumbnail when the composite can't be decoded.
- */
-export async function decodeProcreate(
-  file: ArrayBuffer | Uint8Array | ZipSource,
-  options: DecodeOptions = {}
-): Promise<DecodeResult> {
-  let png: Uint8Array | null = null
-  let name: string | null = null
-  let pixels: Uint8ClampedArray
-  let info_w = 0
-  let info: ProcreateInfo
-  try {
-    info = await streamProcreate(file, {
-      onThumbnail: (p) => (png = p),
-      onInfo: (i) => {
-        name = i.name
-        info_w = i.width
-        pixels = new Uint8ClampedArray(i.width * i.height * 4)
-      },
-      onTile: (t) => {
-        const rowBytes = t.width * 4
-        for (let j = 0; j < t.height; j++) {
-          pixels.set(t.pixels.subarray(j * rowBytes, (j + 1) * rowBytes), ((t.y + j) * info_w + t.x) * 4)
-        }
-      },
-      onProgress: options.onProgress,
-      signal: options.signal,
-      yieldAfterMs: 0
-    })
-  } catch (error) {
-    if (!png || (error as Error)?.name === 'AbortError') throw error
-    console.warn('[procreate-viewer] composite decode failed, using thumbnail', error)
-    return { isThumbnail: true, name, png, error }
-  }
-  const oriented = orient(pixels, info.width, info.height, info.orientation, info.flipH, info.flipV)
-  return {
-    isThumbnail: false,
-    name: info.name,
-    width: oriented.width,
-    height: oriented.height,
-    pixels: oriented.pixels,
-    layerCount: info.layerCount,
-    background: info.background
-  }
 }

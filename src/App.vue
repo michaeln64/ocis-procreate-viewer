@@ -73,15 +73,36 @@ import { Resource, SpaceResource } from '@ownclouders/web-client'
 import type { ClientService } from '@ownclouders/web-pkg'
 import { useGettext } from 'vue3-gettext'
 import { ProcreateInfo, ProcreateTile, streamProcreate } from './decoder/procreate'
+import type { ZipSource } from './decoder/zip'
 import { remoteZip, resourceSize } from './remote'
 import { placement } from './orient'
 
-// iOS/iPadOS Safari refuses canvases above ~16.7 MP; desktop browsers allow far more.
-const isIOS =
-  typeof navigator !== 'undefined' &&
-  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
-const MAX_CANVAS_PIXELS = isIOS ? 16_777_216 : 150_000_000
+/**
+ * Largest canvas drawn at full resolution; bigger documents are shown at half
+ * (or quarter...) size. A canvas costs 4 bytes a pixel, so this goes by the
+ * device's memory where the browser reports it (Chrome and Edge do, rounded
+ * down and capped at 8 GB). iOS/iPadOS Safari refuses canvases above ~16.7 MP.
+ */
+function canvasPixelLimit(): number {
+  if (typeof navigator === 'undefined') return 67_108_864
+  const isIOS =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  if (isIOS) return 16_777_216 // 64 MB
+  const gb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+  if (gb === undefined) return 67_108_864 // 256 MB
+  if (gb <= 1) return 8_388_608 // 32 MB
+  if (gb <= 2) return 16_777_216 // 64 MB
+  if (gb <= 4) return 33_554_432 // 128 MB
+  return 150_000_000
+}
+const MAX_CANVAS_PIXELS = canvasPixelLimit()
+
+/** Frees a canvas's pixels now rather than whenever the garbage collector runs (matters on iOS). */
+const freeCanvas = (canvas: HTMLCanvasElement | undefined) => {
+  if (!canvas) return
+  canvas.width = 0
+  canvas.height = 0
+}
 
 /** Box-filter downscale of a straight RGBA tile by a power-of-two factor. */
 function downscaleTile(px: Uint8ClampedArray, w: number, h: number, f: number) {
@@ -119,8 +140,8 @@ export default defineComponent({
   props: {
     space: { type: Object as PropType<SpaceResource>, required: false, default: null },
     resource: { type: Object as PropType<Resource>, required: true },
-    /** Only used by the local dev harness: the whole file, already in memory. */
-    localFile: { type: Object as PropType<ArrayBuffer>, required: false, default: null }
+    /** Only used by the local dev harness: a file already in memory. */
+    localSource: { type: Object as PropType<ZipSource>, required: false, default: null }
   },
   setup(props) {
     const { $gettext } = useGettext()
@@ -182,11 +203,12 @@ export default defineComponent({
       info.value = null
       thumbOnly.value = false
       releaseThumb()
+      freeCanvas(unref(canvasRef))
       shrink = 1
 
-      let source: ArrayBuffer | ReturnType<typeof remoteZip>
-      if (props.localFile) {
-        source = props.localFile
+      let source: ZipSource
+      if (props.localSource) {
+        source = props.localSource
       } else if (props.space && props.resource?.path && resourceSize(props.resource)) {
         source = remoteZip(clientService, props.space, props.resource.path, resourceSize(props.resource), abort.signal)
       } else {
@@ -289,7 +311,7 @@ export default defineComponent({
     }
 
     watch(
-      () => [props.localFile, props.space, props.resource?.id, props.resource?.etag],
+      () => [props.localSource, props.space, props.resource?.id, props.resource?.etag],
       () => render(),
       { immediate: true }
     )
@@ -397,6 +419,7 @@ export default defineComponent({
       generation++
       abort?.abort()
       releaseThumb()
+      freeCanvas(unref(canvasRef))
       window.removeEventListener('resize', onResize)
     })
 
@@ -415,7 +438,9 @@ export default defineComponent({
 
     function downloadPng() {
       const base = (props.resource?.name || unref(title) || 'procreate').replace(/\.procreate$/i, '')
-      orientedCanvas().toBlob((blob) => {
+      const canvas = orientedCanvas()
+      canvas.toBlob((blob) => {
+        freeCanvas(canvas)
         if (!blob) return
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')

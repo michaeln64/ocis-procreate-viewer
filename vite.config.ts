@@ -33,6 +33,8 @@ export default defineConfig({
     }
   },
   test: {
+    // the SDK's own list is merged in (arrays are joined); keep local scratch files out
+    exclude: ['.bench/**'],
     globals: true,
     environment: 'node',
     testTimeout: 120000
