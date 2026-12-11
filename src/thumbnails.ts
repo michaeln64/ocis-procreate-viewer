@@ -3,8 +3,10 @@ import { Resource } from '@ownclouders/web-client'
 import { useClientService, useResourcesStore } from '@ownclouders/web-pkg'
 import { readProcreateThumbnail } from './decoder/procreate'
 import { remoteZip, resourceSize, rootSpace } from './remote'
+import { takeNext } from './queue'
 
-const CONCURRENCY = 2
+/** Parallel thumbnail fetches. Each is 2-3 small range requests over one HTTP/2 connection. */
+const CONCURRENCY = 6
 const CACHE_LIMIT = 300
 
 const isProcreate = (r: Resource) =>
@@ -28,6 +30,12 @@ export function setupProcreateThumbnails() {
 
   const keyOf = (r: Resource) => `${r.fileId || r.id}:${r.etag || ''}`
 
+  // Rows and tiles in the file list carry the resource id in data-item-id.
+  // Track which ones are on screen so their thumbnails are fetched first.
+  const visible = new Set<string>()
+  const isOnScreen = (key: string) => (pending.get(key) || []).some((r) => visible.has(String(r.id)))
+  watchVisibleItems(visible, () => pump())
+
   const apply = (key: string, url: string | null) => {
     for (const r of pending.get(key) || []) {
       if (url && !r.thumbnail) {
@@ -48,7 +56,7 @@ export function setupProcreateThumbnails() {
 
   const pump = () => {
     while (running < CONCURRENCY && queue.length) {
-      const key = queue.shift()
+      const key = takeNext(queue, isOnScreen)
       const resource = pending.get(key)?.[0]
       if (!resource) continue
       running++
@@ -101,4 +109,52 @@ export function setupProcreateThumbnails() {
     },
     { immediate: true }
   )
+}
+
+/**
+ * Keeps `visible` in sync with the file list items currently in the viewport,
+ * and calls `onShown` when an item scrolls into view.
+ */
+function watchVisibleItems(visible: Set<string>, onShown: () => void) {
+  if (typeof IntersectionObserver === 'undefined' || typeof MutationObserver === 'undefined') return
+
+  const intersection = new IntersectionObserver(
+    (entries) => {
+      let shown = false
+      for (const entry of entries) {
+        const id = (entry.target as HTMLElement).dataset.itemId
+        if (!id) continue
+        if (entry.isIntersecting) {
+          visible.add(id)
+          shown = true
+        } else {
+          visible.delete(id)
+        }
+      }
+      if (shown) onShown()
+    },
+    { rootMargin: '200px 0px' } // count rows just below the fold as on screen
+  )
+
+  const observed = new WeakSet<Element>()
+  const observeAll = () => {
+    for (const el of document.querySelectorAll('[data-item-id]')) {
+      if (observed.has(el)) continue
+      observed.add(el)
+      intersection.observe(el)
+    }
+  }
+
+  // The file list renders rows as it goes; pick up new ones in batches
+  let scheduled = false
+  new MutationObserver(() => {
+    if (scheduled) return
+    scheduled = true
+    requestAnimationFrame(() => {
+      scheduled = false
+      observeAll()
+    })
+  }).observe(document.body, { childList: true, subtree: true })
+
+  observeAll()
 }
