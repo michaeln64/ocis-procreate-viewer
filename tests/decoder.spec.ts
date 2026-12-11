@@ -8,8 +8,9 @@
 import { readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { unzipSync, zlibSync, unzlibSync } from 'fflate'
-import { decodeProcreate, ProcreateImage, readProcreateThumbnail } from '../src/decoder/procreate'
+import { readProcreateThumbnail } from '../src/decoder/procreate'
 import { RangeZip } from '../src/decoder/zip'
+import { decodeImage } from './helpers/decode'
 
 const dir = process.env.PROCREATE_SAMPLES
 const outDir = process.env.PROCREATE_OUT
@@ -119,12 +120,10 @@ function compareToThumb(img: { width: number; height: number; pixels: Uint8Clamp
   return sum / n
 }
 
-describe.skipIf(!files.length)('decodeProcreate on real files', () => {
+describe.skipIf(!files.length)('decoding real files', () => {
   it.each(files)('%s', async (f) => {
     const bytes = readFileSync(join(dir, f))
-    const decoded = await decodeProcreate(bytes)
-    if (decoded.isThumbnail) throw decoded.error
-    const res = decoded as ProcreateImage
+    const res = await decodeImage(new Uint8Array(bytes))
     expect(res.pixels.length).toBe(res.width * res.height * 4)
     const opaque = res.pixels.reduce((n, v, i) => (i % 4 === 3 && v > 0 ? n + 1 : n), 0)
     expect(opaque).toBeGreaterThan(0)
@@ -164,11 +163,8 @@ describe.skipIf(!files.length)('RangeZip partial loading', () => {
 
     fetched = 0
     requests = 0
-    const remote = await decodeProcreate(new RangeZip(reader, bytes.length))
-    const local = await decodeProcreate(bytes)
-    if (remote.isThumbnail || local.isThumbnail) throw new Error('fell back to thumbnail')
-    const r = remote as ProcreateImage
-    const l = local as ProcreateImage
+    const r = await decodeImage(new RangeZip(reader, bytes.length))
+    const l = await decodeImage(bytes)
     expect([r.width, r.height]).toEqual([l.width, l.height])
     expect(Buffer.compare(Buffer.from(r.pixels.buffer), Buffer.from(l.pixels.buffer))).toBe(0)
 

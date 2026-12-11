@@ -15,17 +15,26 @@ export type OnProgress = (loaded: number, total: number) => void
 export interface ZipSource {
   /** All entry names in the archive. */
   names(): Promise<string[]>
-  /** Fetches the given entries. Missing names are omitted from the result. */
-  read(names: string[], onProgress?: OnProgress): Promise<Record<string, Uint8Array>>
+  /**
+   * Fetches the given entries. Missing names are omitted from the result.
+   * Throws if one is bigger than `maxBytes` (compressed or not).
+   */
+  read(names: string[], maxBytes?: number): Promise<Record<string, Uint8Array>>
   /**
    * Like read(), but hands each entry over as soon as its bytes are available,
    * so callers can decode while the rest is still downloading. Entries arrive
    * in no particular order. Resolves once every entry has been delivered.
+   * Entries bigger than MAX_ENTRY_BYTES are refused.
    */
   stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress): Promise<void>
 }
 
-/** Zip held fully in memory (e.g. tests, or servers without Range support). */
+/** Largest single entry we will read; Procreate's own entries are far smaller. */
+const MAX_ENTRY_BYTES = 64 * 1024 * 1024
+
+const tooBig = (name: string) => new Error(`${name} is too large to read`)
+
+/** Zip held fully in memory (the local dev harness and tests). */
 export class MemoryZip implements ZipSource {
   private entryNames: string[]
   constructor(private readonly bytes: Uint8Array) {}
@@ -44,9 +53,15 @@ export class MemoryZip implements ZipSource {
     return this.entryNames
   }
 
-  async read(names: string[]) {
+  async read(names: string[], maxBytes = MAX_ENTRY_BYTES) {
     const wanted = new Set(names)
-    return unzipSync(this.bytes, { filter: (f) => wanted.has(f.name) })
+    return unzipSync(this.bytes, {
+      filter: (f) => {
+        if (!wanted.has(f.name)) return false
+        if (f.size > maxBytes || f.originalSize > maxBytes) throw tooBig(f.name)
+        return true
+      }
+    })
   }
 
   async stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress) {
@@ -75,10 +90,12 @@ const LOCAL_HEADER = 30
 const LOCAL_SLACK = 512
 /** Entries closer than this are fetched in one request rather than two. */
 const MERGE_GAP = 256 * 1024
-/** Upper bound for one merged request. */
-const MAX_REQUEST = 16 * 1024 * 1024
+/** Upper bound for one merged request; with CONCURRENCY this caps the bytes in flight at 32 MB. */
+const MAX_REQUEST = 4 * 1024 * 1024
 /** Parallel requests. Browsers multiplex these over one HTTP/2 connection. */
-const DEFAULT_CONCURRENCY = 8
+const CONCURRENCY = 8
+/** The central directory lists every entry; even huge Procreate files keep it to a few MB. */
+const MAX_DIRECTORY_BYTES = 32 * 1024 * 1024
 
 interface Group {
   start: number
@@ -88,15 +105,11 @@ interface Group {
 
 export class RangeZip implements ZipSource {
   private entries: Map<string, Entry>
-  private readonly concurrency: number
 
   constructor(
     private readonly readRange: RangeReader,
-    private readonly fileSize: number,
-    options: { concurrency?: number } = {}
-  ) {
-    this.concurrency = Math.max(1, Math.min(32, options.concurrency || DEFAULT_CONCURRENCY))
-  }
+    private readonly fileSize: number
+  ) {}
 
   private async loadDirectory() {
     if (this.entries) return
@@ -122,6 +135,7 @@ export class RangeZip implements ZipSource {
     const loc = eocd - 20
     if (loc >= 0 && tv.getUint32(loc, true) === 0x07064b50) {
       const z64Offset = Number(tv.getBigUint64(loc + 8, true))
+      if (z64Offset + 56 > size) throw new Error('Corrupt zip64 locator')
       const z64 = await this.readRange(z64Offset, z64Offset + 56)
       const zv = new DataView(z64.buffer, z64.byteOffset, z64.byteLength)
       if (zv.getUint32(0, true) === 0x06064b50) {
@@ -131,6 +145,7 @@ export class RangeZip implements ZipSource {
       }
     }
 
+    if (cdSize > MAX_DIRECTORY_BYTES || cdOffset + cdSize > size) throw new Error('Corrupt zip central directory')
     const tailStart = size - tailLen
     const cd =
       cdOffset >= tailStart
@@ -178,19 +193,27 @@ export class RangeZip implements ZipSource {
     return [...this.entries.keys()]
   }
 
-  async read(names: string[], onProgress?: OnProgress) {
+  async read(names: string[], maxBytes = MAX_ENTRY_BYTES) {
     const out: Record<string, Uint8Array> = {}
-    await this.stream(names, (name, data) => void (out[name] = data), onProgress)
+    await this.fetch(names, maxBytes, (name, data) => void (out[name] = data))
     return out
   }
 
-  async stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress) {
+  stream(names: string[], onEntry: OnEntry, onProgress?: OnProgress) {
+    return this.fetch(names, MAX_ENTRY_BYTES, onEntry, onProgress)
+  }
+
+  private async fetch(names: string[], maxBytes: number, onEntry: OnEntry, onProgress?: OnProgress) {
     await this.loadDirectory()
     const wanted = names
       .map((n) => this.entries.get(n))
       .filter(Boolean)
       .sort((a, b) => a.offset - b.offset)
     if (!wanted.length) return
+    for (const ent of wanted) {
+      if (ent.compSize > maxBytes || ent.size > maxBytes) throw tooBig(ent.name)
+      if (ent.offset + ent.compSize > this.fileSize) throw new Error(`Corrupt zip entry ${ent.name}`)
+    }
 
     // Group entries into as few byte ranges as is sensible
     const groups: Group[] = []
@@ -211,18 +234,23 @@ export class RangeZip implements ZipSource {
     let next = 0
 
     const worker = async () => {
-      while (next < groups.length) {
-        const g = groups[next++]
-        const buf = await this.readRange(g.start, g.end)
-        loaded += g.end - g.start
-        onProgress?.(loaded, total)
-        for (const ent of g.entries) {
-          const data = this.extract(buf, ent.offset - g.start, ent) ?? (await this.readExact(ent))
-          await onEntry(ent.name, data)
+      try {
+        while (next < groups.length) {
+          const g = groups[next++]
+          const buf = await this.readRange(g.start, g.end)
+          loaded += g.end - g.start
+          onProgress?.(loaded, total)
+          for (const ent of g.entries) {
+            const data = this.extract(buf, ent.offset - g.start, ent) ?? (await this.readExact(ent))
+            await onEntry(ent.name, data)
+          }
         }
+      } catch (e) {
+        next = groups.length // one failure stops the other workers too
+        throw e
       }
     }
-    await Promise.all(Array.from({ length: Math.min(this.concurrency, groups.length) }, worker))
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, groups.length) }, worker))
   }
 
   /** Fallback when a local header was bigger than LOCAL_SLACK allowed for. */

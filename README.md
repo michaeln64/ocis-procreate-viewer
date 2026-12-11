@@ -10,7 +10,8 @@ apart from two static files.
 - Zoom (wheel, trackpad pinch, touch pinch, buttons), pan by dragging, double-click to toggle fit and 100%
 - Download as PNG
 - Thumbnails for `.procreate` files in the file list (list and tiles view)
-- Thumbnails load only for files on or near the screen, and are saved in the browser at a small size, so a folder you have opened before shows them without downloading anything
+- Thumbnails load only for files on or near the screen, and are saved in the browser at a small size (384 px, about 15 KB each, at most 600 kept), so a folder you have opened before shows them without downloading anything
+- At most 150 thumbnails are held in memory; ones scrolled out of view are dropped and reloaded from the saved copy, so big folders stay light on older devices
 - Downloads only the parts of the file it needs: the image data, not the other layers or the timelapse video. In tests this cut a 116 MB file to about 22 MB, and a thumbnail costs about 0.6 MB.
 - Shows the embedded preview straight away and paints the full-resolution tiles over it as they arrive, so large files are usable while they load
 - Rotated or flipped canvases are shown with a transform instead of copying the whole image, which keeps memory low on big canvases
@@ -65,6 +66,8 @@ PROCREATE_SAMPLES=/path/to/folder/of/procreate/files pnpm test
 ```
 
 Each file is decoded and compared with the thumbnail Procreate embeds in it.
+The rest of the tests run without sample files, including checks that
+damaged or hostile files fail quickly instead of hanging the page.
 
 Standalone harness (no oCIS needed): put `.procreate` files in
 `dev/public/samples/`, then run `pnpm vite --config dev/vite.config.ts` and open
@@ -73,7 +76,7 @@ Standalone harness (no oCIS needed): put `.procreate` files in
 ## Limits
 
 - Shows the flattened image only, not individual layers.
-- Very large canvases are shown at reduced resolution on iPhone/iPad, because iOS limits canvas size to about 16.7 MP.
-- The flattened image is held in browser memory, so very large canvases can be slow on a phone.
+- Very large canvases are shown at reduced resolution on devices with little memory: iPhone/iPad (iOS limits canvases to about 16.7 MP), and in Chrome or Edge on devices with 4 GB or less.
+- The flattened image is held in browser memory (4 bytes per pixel), so very large canvases can be slow on a phone.
 - Thumbnails are made in the browser from the preview Procreate saves inside each file. Other oCIS clients, like the desktop and mobile apps, still show a plain icon.
-- Saved thumbnails stay in the browser's storage for the oCIS site until the browser's site data is cleared. They aren't removed when you sign out, which matters on a shared computer.
+- Saved thumbnails are kept per user in the browser's storage for the oCIS site. They are deleted when you sign out or when someone else signs in on that browser, and nothing is saved for visitors using a public link. If the browser is closed without signing out, they stay until the next sign-in or until the site data is cleared.

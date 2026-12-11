@@ -3,7 +3,7 @@
  * transform. This checks that transform lands every pixel exactly where the
  * pixel-rotating `orient()` in the decoder would have put it.
  */
-import { orient } from '../src/decoder/procreate'
+import { orient } from './helpers/decode'
 import { placement } from '../src/orient'
 
 const W = 5
@@ -44,7 +44,8 @@ describe('placement() matches orient()', () => {
         expect([expected.pixels[i], expected.pixels[i + 1]]).toEqual([x, y])
       }
     }
-    // the CSS string lists the same steps, in the same order
-    expect(p.css.split(') ').length).toBe(p.css === 'none' ? 1 : p.css.split(') ').length)
+    // skipping the CSS transform is only right when the matrix does nothing
+    // (180° plus both flips also adds up to nothing, but still lists its steps)
+    if (p.css === 'none') expect([a, b, c, d, e, f].map((v) => v + 0)).toEqual([1, 0, 0, 1, 0, 0])
   })
 })

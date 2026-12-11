@@ -1,9 +1,12 @@
 /**
- * LZO1X-1 decompressor (pure TypeScript port of minilzo's lzo1x_decompress).
+ * LZO1X-1 decompressor (TypeScript port of minilzo's lzo1x_decompress_safe).
  * Procreate stores every 256x256 RGBA tile as an LZO1X compressed blob.
+ *
+ * Every read is checked against the input, so truncated or hostile data
+ * throws instead of running past the end (which used to loop forever).
  */
-export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
-  const out = new Uint8Array(outLen)
+export function lzo1xDecompress(src: Uint8Array, outLen: number, out: Uint8Array = new Uint8Array(outLen)): Uint8Array {
+  if (out.length !== outLen) throw new Error('LZO: output buffer has the wrong size')
   let ip = 0
   let op = 0
   let t = 0
@@ -16,6 +19,19 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
   const S_MATCH_NEXT = 4
   let state = S_LOOP
 
+  /** Next input byte; throws at the end of the input. */
+  const byte = () => {
+    if (ip >= src.length) throw new Error('LZO: input overrun')
+    return src[ip++]
+  }
+  /** The two-byte little-endian distance that follows some match codes. */
+  const pair = () => {
+    if (ip + 2 > src.length) throw new Error('LZO: input overrun')
+    const lo = src[ip]
+    const hi = src[ip + 1]
+    ip += 2
+    return [lo, hi]
+  }
   const copyLiterals = (n: number) => {
     if (ip + n > src.length || op + n > outLen) throw new Error('LZO: input/output overrun')
     out.set(src.subarray(ip, ip + n), op)
@@ -29,16 +45,13 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
   }
   const readLongLength = (base: number) => {
     let n = 0
-    while (src[ip] === 0) {
-      n += 255
-      ip++
-      if (ip >= src.length) throw new Error('LZO: input overrun')
-    }
-    return n + base + src[ip++]
+    let b: number
+    while ((b = byte()) === 0) n += 255
+    return n + base + b
   }
 
-  if (src[0] > 17) {
-    t = src[ip++] - 17
+  if (src.length && src[0] > 17) {
+    t = byte() - 17
     if (t < 4) {
       state = S_MATCH_NEXT
     } else {
@@ -50,7 +63,7 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
   for (;;) {
     switch (state) {
       case S_LOOP: {
-        t = src[ip++]
+        t = byte()
         if (t >= 16) {
           state = S_MATCH
           break
@@ -61,33 +74,33 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
         break
       }
       case S_FIRST_LITERAL_RUN: {
-        t = src[ip++]
+        t = byte()
         if (t >= 16) {
           state = S_MATCH
           break
         }
-        mPos = op - (1 + 0x0800) - (t >> 2) - (src[ip++] << 2)
+        mPos = op - (1 + 0x0800) - (t >> 2) - (byte() << 2)
         copyMatch(3)
         state = S_MATCH_DONE
         break
       }
       case S_MATCH: {
         if (t >= 64) {
-          mPos = op - 1 - ((t >> 2) & 7) - (src[ip++] << 3)
+          mPos = op - 1 - ((t >> 2) & 7) - (byte() << 3)
           t = (t >> 5) - 1
           copyMatch(t + 2)
         } else if (t >= 32) {
           t &= 31
           if (t === 0) t = readLongLength(31)
-          mPos = op - 1 - ((src[ip] >> 2) + (src[ip + 1] << 6))
-          ip += 2
+          const [lo, hi] = pair()
+          mPos = op - 1 - ((lo >> 2) + (hi << 6))
           copyMatch(t + 2)
         } else if (t >= 16) {
           mPos = op - ((t & 8) << 11)
           t &= 7
           if (t === 0) t = readLongLength(7)
-          mPos -= (src[ip] >> 2) + (src[ip + 1] << 6)
-          ip += 2
+          const [lo, hi] = pair()
+          mPos -= (lo >> 2) + (hi << 6)
           if (mPos === op) {
             // end-of-stream marker
             if (op !== outLen) throw new Error(`LZO: expected ${outLen} bytes, got ${op}`)
@@ -96,7 +109,7 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
           mPos -= 0x4000
           copyMatch(t + 2)
         } else {
-          mPos = op - 1 - (t >> 2) - (src[ip++] << 2)
+          mPos = op - 1 - (t >> 2) - (byte() << 2)
           copyMatch(2)
         }
         state = S_MATCH_DONE
@@ -109,11 +122,10 @@ export function lzo1xDecompress(src: Uint8Array, outLen: number): Uint8Array {
       }
       case S_MATCH_NEXT: {
         copyLiterals(t)
-        t = src[ip++]
+        t = byte()
         state = S_MATCH
         break
       }
     }
-    if (ip > src.length) throw new Error('LZO: input overrun')
   }
 }
