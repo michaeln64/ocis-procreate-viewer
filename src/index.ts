@@ -1,10 +1,31 @@
-import { AppWrapperRoute, defineWebApplication } from '@ownclouders/web-pkg'
+import { defineComponent, h, PropType, provide } from 'vue'
+import type { Resource, SpaceResource } from '@ownclouders/web-client'
+import { AppWrapperRoute, defineWebApplication, useDownloadFile } from '@ownclouders/web-pkg'
 import { useGettext } from 'vue3-gettext'
 import ProcreateViewer from './App.vue'
+import { DOWNLOAD_ORIGINAL } from './download'
 import translations from '../l10n/translations.json'
 import { setupProcreateThumbnails } from './thumbnails'
 
 const applicationId = 'procreate-viewer'
+
+/**
+ * Gives the viewer oCIS's own file download, kept out of App.vue so the
+ * local dev harness can run the viewer without oCIS.
+ */
+const ViewerWithDownload = defineComponent({
+  name: 'ProcreateViewerRoute',
+  // oCIS's app wrapper looks at the declared props to decide what to pass in
+  props: {
+    space: { type: Object as PropType<SpaceResource>, required: false, default: null },
+    resource: { type: Object as PropType<Resource>, required: true }
+  },
+  setup(props) {
+    const { downloadFile } = useDownloadFile()
+    provide(DOWNLOAD_ORIGINAL, (space, file) => downloadFile(space, file))
+    return () => h(ProcreateViewer, { space: props.space, resource: props.resource })
+  }
+})
 
 export default defineWebApplication({
   setup() {
@@ -18,7 +39,7 @@ export default defineWebApplication({
         name: applicationId,
         path: '/:driveAliasAndItem(.*)?',
         // The viewer fetches only the parts of the file it needs itself
-        component: AppWrapperRoute(ProcreateViewer, { applicationId }),
+        component: AppWrapperRoute(ViewerWithDownload, { applicationId }),
         meta: {
           authContext: 'hybrid',
           title: $gettext('Procreate Viewer'),
