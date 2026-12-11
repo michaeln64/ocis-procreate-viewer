@@ -11,16 +11,13 @@
         </button>
         <button type="button" class="pcv-btn" :title="$gettext('Zoom in')" @click="zoomBy(1.25)">+</button>
         <button type="button" class="pcv-btn" :title="$gettext('Actual size')" @click="actualSize">1:1</button>
-        <button
-          type="button"
-          class="pcv-btn"
-          :title="$gettext('Download as PNG')"
-          :disabled="loading"
-          @click="downloadPng"
-        >
-          {{ $gettext('PNG') }}
+        <button type="button" class="pcv-btn" :disabled="loading" @click="downloadPng">
+          {{ $gettext('Download as PNG') }}
         </button>
       </template>
+      <button v-if="canDownloadOriginal" type="button" class="pcv-btn" @click="downloadOriginal">
+        {{ $gettext('Download as Procreate') }}
+      </button>
     </div>
 
     <div v-if="notice" class="pcv-notice">{{ notice }}</div>
@@ -76,6 +73,7 @@ import { ProcreateInfo, ProcreateTile, streamProcreate } from './decoder/procrea
 import type { ZipSource } from './decoder/zip'
 import { remoteZip, resourceSize } from './remote'
 import { placement } from './orient'
+import { DOWNLOAD_ORIGINAL, DownloadOriginal } from './download'
 
 /**
  * Largest canvas drawn at full resolution; bigger documents are shown at half
@@ -147,6 +145,8 @@ export default defineComponent({
     const { $gettext } = useGettext()
     // same as web-pkg's useClientService(), without pulling web-pkg into the dev harness
     const clientService = inject<ClientService>('$clientService', null)
+    // provided by index.ts inside oCIS; absent in the local dev harness
+    const downloadFile = inject<DownloadOriginal | null>(DOWNLOAD_ORIGINAL, null)
     const canvasRef = ref<HTMLCanvasElement>()
     const viewportRef = ref<HTMLDivElement>()
 
@@ -436,6 +436,13 @@ export default defineComponent({
       return out
     }
 
+    const canDownloadOriginal = computed(() => !!(downloadFile && props.space && props.resource?.path))
+
+    /** Downloads the .procreate file itself; oCIS hands the browser a link, so nothing is loaded into memory. */
+    function downloadOriginal() {
+      if (canDownloadOriginal.value) void downloadFile(props.space, props.resource)
+    }
+
     function downloadPng() {
       const base = (props.resource?.name || unref(title) || 'procreate').replace(/\.procreate$/i, '')
       const canvas = orientedCanvas()
@@ -480,7 +487,9 @@ export default defineComponent({
       onPointerMove,
       onPointerUp,
       onDoubleClick,
-      downloadPng
+      downloadPng,
+      canDownloadOriginal,
+      downloadOriginal
     }
   }
 })

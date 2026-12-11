@@ -8,7 +8,7 @@ apart from two static files.
 - Supports older (LZO `.chunk`) and current (Apple LZ4 `.lz4`) Procreate files
 - Respects canvas rotation, flips and background colour (shows a checkerboard when the background is hidden)
 - Zoom (wheel, trackpad pinch, touch pinch, buttons), pan by dragging, double-click to toggle fit and 100%
-- Download as PNG
+- Download the flattened image as a PNG, or the original .procreate file
 - Thumbnails for `.procreate` files in the file list (list and tiles view)
 - Thumbnails load only for files on or near the screen, and are saved in the browser at a small size (384 px, about 15 KB each, at most 600 kept), so a folder you have opened before shows them without downloading anything
 - At most 150 thumbnails are held in memory; ones scrolled out of view are dropped and reloaded from the saved copy, so big folders stay light on older devices
