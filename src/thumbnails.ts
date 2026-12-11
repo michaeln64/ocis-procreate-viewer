@@ -4,13 +4,18 @@ import { useClientService, useResourcesStore } from '@ownclouders/web-pkg'
 import { readProcreateThumbnail } from './decoder/procreate'
 import { remoteZip, resourceSize, rootSpace } from './remote'
 import { takeNext } from './queue'
+import { ThumbnailStore, shrinkImage } from './thumbcache'
 
 /** Parallel thumbnail fetches. Each is 2-3 small range requests over one HTTP/2 connection. */
 const CONCURRENCY = 6
-const CACHE_LIMIT = 300
+/** Thumbnail images kept in memory for this page. Saved thumbnails are ~30 KB, so this is ~60 MB at most. */
+const CACHE_LIMIT = 2000
 
 const isProcreate = (r: Resource) =>
-  !r.isFolder && (r.extension?.toLowerCase() === 'procreate' || /\.procreate$/i.test(r.name || ''))
+  !r.isFolder &&
+  // "._name" files are macOS metadata left behind by copying from a Mac, not Procreate files
+  !(r.name || '').startsWith('._') &&
+  (r.extension?.toLowerCase() === 'procreate' || /\.procreate$/i.test(r.name || ''))
 
 /**
  * oCIS's thumbnail service doesn't understand .procreate files, so the file
@@ -21,6 +26,7 @@ const isProcreate = (r: Resource) =>
 export function setupProcreateThumbnails() {
   const resourcesStore = useResourcesStore()
   const clientService = useClientService()
+  const store = ThumbnailStore.open()
 
   // key: file id + etag, so an edited file gets a fresh thumbnail
   const cache = new Map<string, string | null>()
@@ -31,10 +37,12 @@ export function setupProcreateThumbnails() {
   const keyOf = (r: Resource) => `${r.fileId || r.id}:${r.etag || ''}`
 
   // Rows and tiles in the file list carry the resource id in data-item-id.
-  // Track which ones are on screen so their thumbnails are fetched first.
+  // oCIS keeps the whole folder in the store even when it shows 100 items a
+  // page, so only items on or near the screen get a thumbnail; the rest wait
+  // until they are scrolled into view. Without IntersectionObserver, load all.
   const visible = new Set<string>()
   const isOnScreen = (key: string) => (pending.get(key) || []).some((r) => visible.has(String(r.id)))
-  watchVisibleItems(visible, () => pump())
+  const tracking = watchVisibleItems(visible, () => pump())
 
   const apply = (key: string, url: string | null) => {
     for (const r of pending.get(key) || []) {
@@ -47,16 +55,22 @@ export function setupProcreateThumbnails() {
 
   const remember = (key: string, url: string | null) => {
     cache.set(key, url)
-    if (cache.size > CACHE_LIMIT) {
-      const [oldKey, oldUrl] = cache.entries().next().value
+    if (cache.size <= CACHE_LIMIT) return
+    // Free the oldest image that nothing on the page still shows; revoking
+    // one that a tile is displaying turns it into a broken image.
+    const inUse = new Set(resourcesStore.resources.map((r) => r.thumbnail).filter(Boolean))
+    for (const [oldKey, oldUrl] of cache) {
+      if (oldUrl && inUse.has(oldUrl)) continue
       cache.delete(oldKey)
       if (oldUrl) URL.revokeObjectURL(oldUrl)
+      break
     }
   }
 
   const pump = () => {
     while (running < CONCURRENCY && queue.length) {
-      const key = takeNext(queue, isOnScreen)
+      const key = takeNext(queue, isOnScreen, !tracking)
+      if (key === undefined) break
       const resource = pending.get(key)?.[0]
       if (!resource) continue
       running++
@@ -77,11 +91,18 @@ export function setupProcreateThumbnails() {
   }
 
   const load = async (r: Resource): Promise<string | null> => {
+    const fileId = String(r.fileId || r.id)
+    const etag = r.etag || ''
+    const saved = await (await store)?.get(fileId, etag)
+    if (saved) return URL.createObjectURL(saved)
+
     const size = resourceSize(r)
     if (!size || !r.webDavPath) return null
     const png = await readProcreateThumbnail(remoteZip(clientService, rootSpace, r.webDavPath, size))
     if (!png) return null
-    return URL.createObjectURL(new Blob([png as BlobPart], { type: 'image/png' }))
+    const thumb = await shrinkImage(new Blob([png as BlobPart], { type: 'image/png' }))
+    void (await store)?.put(fileId, etag, thumb)
+    return URL.createObjectURL(thumb)
   }
 
   const consider = (r: Resource) => {
@@ -113,10 +134,11 @@ export function setupProcreateThumbnails() {
 
 /**
  * Keeps `visible` in sync with the file list items currently in the viewport,
- * and calls `onShown` when an item scrolls into view.
+ * and calls `onShown` when an item scrolls into view. Returns false when the
+ * browser can't track visibility.
  */
-function watchVisibleItems(visible: Set<string>, onShown: () => void) {
-  if (typeof IntersectionObserver === 'undefined' || typeof MutationObserver === 'undefined') return
+function watchVisibleItems(visible: Set<string>, onShown: () => void): boolean {
+  if (typeof IntersectionObserver === 'undefined' || typeof MutationObserver === 'undefined') return false
 
   const intersection = new IntersectionObserver(
     (entries) => {
@@ -157,4 +179,5 @@ function watchVisibleItems(visible: Set<string>, onShown: () => void) {
   }).observe(document.body, { childList: true, subtree: true })
 
   observeAll()
+  return true
 }

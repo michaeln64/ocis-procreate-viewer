@@ -10,6 +10,7 @@ apart from two static files.
 - Zoom (wheel, trackpad pinch, touch pinch, buttons), pan by dragging, double-click to toggle fit and 100%
 - Download as PNG
 - Thumbnails for `.procreate` files in the file list (list and tiles view)
+- Thumbnails load only for files on or near the screen, and are saved in the browser at a small size, so a folder you have opened before shows them without downloading anything
 - Downloads only the parts of the file it needs: the image data, not the other layers or the timelapse video. In tests this cut a 116 MB file to about 22 MB, and a thumbnail costs about 0.6 MB.
 - Shows the embedded preview straight away and paints the full-resolution tiles over it as they arrive, so large files are usable while they load
 - Rotated or flipped canvases are shown with a transform instead of copying the whole image, which keeps memory low on big canvases
@@ -75,3 +76,4 @@ Standalone harness (no oCIS needed): put `.procreate` files in
 - Very large canvases are shown at reduced resolution on iPhone/iPad, because iOS limits canvas size to about 16.7 MP.
 - The flattened image is held in browser memory, so very large canvases can be slow on a phone.
 - Thumbnails are made in the browser from the preview Procreate saves inside each file. Other oCIS clients, like the desktop and mobile apps, still show a plain icon.
+- Saved thumbnails stay in the browser's storage for the oCIS site until the browser's site data is cleared. They aren't removed when you sign out, which matters on a shared computer.

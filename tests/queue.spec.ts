@@ -16,4 +16,10 @@ describe('takeNext', () => {
     expect(takeNext(queue, () => false)).toBe('a')
     expect(queue).toEqual(['b'])
   })
+
+  it('leaves the queue alone when nothing is preferred and fallback is off', () => {
+    const queue = ['a', 'b']
+    expect(takeNext(queue, () => false, false)).toBeUndefined()
+    expect(queue).toEqual(['a', 'b'])
+  })
 })
